@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import configparser
+import fcntl
 import json
 import os
 import shlex
@@ -10,6 +11,7 @@ import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
+
 
 @dataclass
 class WindowItem:
@@ -38,6 +40,37 @@ class WindowItem:
 
 class BackendError(RuntimeError):
     pass
+
+
+def run_quiet(cmd: list[str]) -> bool:
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return True
+    except Exception:
+        return False
+
+
+def capslock_is_on() -> bool:
+    if shutil.which("xset"):
+        try:
+            out = subprocess.check_output(["xset", "q"], text=True, stderr=subprocess.DEVNULL)
+            return "Caps Lock:   on" in out or "Caps Lock: on" in out
+        except Exception:
+            pass
+    return False
+
+
+def turn_capslock_off() -> None:
+    if shutil.which("ydotool"):
+        run_quiet(["ydotool", "key", "58:1", "58:0"])
+        return
+    if shutil.which("xdotool"):
+        if capslock_is_on():
+            run_quiet(["xdotool", "key", "Caps_Lock"])
+        return
+    if shutil.which("wtype"):
+        run_quiet(["wtype", "-P", "Caps_Lock", "-p", "Caps_Lock"])
+        return
 
 
 class Backend:
@@ -259,13 +292,13 @@ class QuickSwitchApp:
     def __init__(self, backend: Backend):
         self.backend = backend
         self.session_type = os.environ.get("XDG_SESSION_TYPE", "")
-        self.desktop_apps = []
+        self.desktop_apps = load_desktop_apps()
         self.root = tk.Tk()
         self.root.title("Quick Switch")
         self.root.overrideredirect(False)
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#111111")
-        self.root.bind("<Escape>", lambda e: self.root.destroy())
+        self.root.bind("<Escape>", lambda e: self.close_app())
         self.root.bind("<Control-r>", lambda e: self.refresh())
         self.root.bind("<Button-1>", self.keep_entry_focus, add="+")
 
@@ -341,7 +374,7 @@ class QuickSwitchApp:
         self.listbox.bind("<Double-Button-1>", self.activate_selected)
         self.listbox.bind("<ButtonRelease-1>", self.on_listbox_click)
         self.listbox.bind("<Return>", self.activate_selected)
-        self.listbox.bind("<Escape>", lambda e: self.root.destroy())
+        self.listbox.bind("<Escape>", lambda e: self.close_app())
 
         scrollbar = tk.Scrollbar(frame, command=self.listbox.yview)
         scrollbar.pack(side="right", fill="y")
@@ -361,6 +394,13 @@ class QuickSwitchApp:
             widget.bind("<ButtonPress-1>", self.start_drag, add="+")
             widget.bind("<B1-Motion>", self.do_drag, add="+")
 
+        self.root.protocol("WM_DELETE_WINDOW", self.close_app)
+        self.root.after(700, turn_capslock_off)
+
+    def close_app(self):
+        turn_capslock_off()
+        self.root.destroy()
+
     def ensure_entry_focus(self):
         try:
             self.root.lift()
@@ -370,7 +410,6 @@ class QuickSwitchApp:
             self.entry.focus_set()
         except Exception:
             pass
-
 
     def keep_focus_alive(self):
         try:
@@ -408,23 +447,6 @@ class QuickSwitchApp:
         except Exception:
             pass
 
-    def redirect_typing(self, event):
-        if event.keysym in {"Escape", "Return", "Up", "Down", "Next", "Prior", "Tab", "ISO_Left_Tab", "Control_L", "Control_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R", "Super_L", "Super_R"}:
-            return None
-        if event.state & 0x4:
-            return None
-        self.ensure_entry_focus()
-        if event.keysym == "BackSpace":
-            current = self.query.get()
-            self.query.set(current[:-1])
-            self.apply_filter()
-            return "break"
-        if len(event.char) == 1 and event.char.isprintable():
-            self.query.set(self.query.get() + event.char)
-            self.apply_filter()
-            return "break"
-        return None
-
     def fuzzy_score(self, query: str, text: str) -> Optional[int]:
         if not query:
             return 0
@@ -454,7 +476,7 @@ class QuickSwitchApp:
         self.apply_filter()
 
     def combined_items(self) -> List[WindowItem]:
-        return list(self.all_windows)
+        return list(self.all_windows) + list(self.desktop_apps)
 
     def apply_filter(self) -> None:
         q = self.query.get().strip()
@@ -477,12 +499,13 @@ class QuickSwitchApp:
             self.listbox.see(0)
         total_windows = len(self.all_windows)
         visible_windows = sum(1 for i in self.filtered if i.kind == "window")
+        visible_apps = sum(1 for i in self.filtered if i.kind == "app")
         extra = ""
         if self.session_type == "wayland" and self.backend.name == "x11":
             extra = "  |  Wayland erkannt: sichtbar sind hier nur XWayland-Fenster; für native Plasma-Fenster installiere kdotool."
         elif self.backend.name == "kde-wayland":
             extra = "  |  KDE/Wayland erkannt: native Plasma-Fenster werden über KWin abgefragt."
-        self.status.config(text=f"{visible_windows}/{total_windows} Fenster{extra}")
+        self.status.config(text=f"{visible_windows}/{total_windows} Fenster, {visible_apps} Apps{extra}")
 
     def on_query_change(self, _event=None):
         self.apply_filter()
@@ -527,14 +550,13 @@ class QuickSwitchApp:
                 launch_desktop_item(item)
             else:
                 self.backend.focus(item)
-            self.root.destroy()
+            self.close_app()
         except Exception as exc:
             self.status.config(text=f"Öffnen fehlgeschlagen: {exc}")
         return "break"
 
     def run(self) -> None:
         self.root.mainloop()
-
 
 
 def detect_backend() -> Backend:
@@ -570,6 +592,14 @@ def detect_backend() -> Backend:
 
 
 if __name__ == "__main__":
+    lock_path = "/tmp/quickswitch.lock"
+    lock_file = open(lock_path, "w")
+
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+
     try:
         backend = detect_backend()
     except BackendError as exc:
